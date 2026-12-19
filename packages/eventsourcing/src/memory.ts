@@ -92,6 +92,34 @@ const importBatchKey = (batch: HistoryImportBatch): string =>
 type InMemoryEventStoreServices = EventStore | EventBus | HistoryImporter | StreamEraser;
 
 /**
+ * Index of the first element of `events` whose `key` is >= `target`, or
+ * `events.length` when every element is below `target`. The array must be
+ * sorted ascending by `key` — which holds for `state.all` (positions are
+ * assigned monotonically on append; erasure replaces in place preserving
+ * position; history import appends validated contiguous positions) and for
+ * each per-stream array (versions are assigned monotonically on append).
+ * Binary search keeps `read`/`readAll` O(log N + K) instead of O(N) per call,
+ * which otherwise makes projection catch-up O(N^2 / batchSize).
+ */
+const lowerBound = (
+  events: ReadonlyArray<StoredEvent>,
+  target: bigint | number,
+  key: (event: StoredEvent) => bigint | number,
+): number => {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (key(events[mid] as StoredEvent) < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+};
+
+/**
  * In-memory `EventStore`. Appends run inside a single atomic `Ref.modify`,
  * so the per-stream version check and the global position assignment are
  * linearizable: under concurrent appends to one stream exactly one writer
@@ -188,10 +216,9 @@ export const InMemoryEventStore: Layer.Layer<InMemoryEventStoreServices, never> 
           Stream.unwrap(
             Effect.map(Ref.get(ref), (state) => {
               const fromVersion = options?.fromVersion ?? 1;
-              const events = (state.streams.get(streamName) ?? []).filter(
-                (event) => event.version >= fromVersion,
-              );
-              return Stream.fromIterable(events);
+              const stream = state.streams.get(streamName) ?? [];
+              const start = lowerBound(stream, fromVersion, (event) => event.version);
+              return Stream.fromIterable(stream.slice(start));
             }),
           ),
         readAll: (options) =>
@@ -199,13 +226,20 @@ export const InMemoryEventStore: Layer.Layer<InMemoryEventStoreServices, never> 
             Effect.map(Ref.get(ref), (state) => {
               const fromPosition = options?.fromPosition ?? 1n;
               const partitions = readAllPartitions(options?.partition);
-              let events = state.all.filter(
-                (event) =>
-                  event.position >= fromPosition &&
-                  (partitions === undefined ||
-                    (event.metadata.partition !== undefined &&
-                      partitions.includes(event.metadata.partition))),
-              );
+              // Positions are monotonically increasing in `state.all`, so
+              // binary search finds the first candidate; only the slice from
+              // there needs the partition filter and batch limit.
+              const start = lowerBound(state.all, fromPosition, (event) => event.position);
+              let events =
+                partitions === undefined
+                  ? state.all.slice(start)
+                  : state.all
+                      .slice(start)
+                      .filter(
+                        (event) =>
+                          event.metadata.partition !== undefined &&
+                          partitions.includes(event.metadata.partition),
+                      );
               if (options?.batchSize !== undefined) {
                 events = events.slice(0, options.batchSize);
               }
