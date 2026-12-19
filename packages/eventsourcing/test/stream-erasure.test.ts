@@ -251,4 +251,50 @@ describe("stream erasure (in-memory)", () => {
     });
     await Effect.runPromise(program.pipe(Effect.provide(InMemoryAll)));
   });
+
+  test("readAll/read with offsets stay correct after erasure (tombstones preserve positions)", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* EventStore;
+      // Positions: 1(x:v1), 2(y:v1), 3(x:v2), 4(z:v1), 5(x:v3)
+      yield* store.append("Counter-x", 0, [event(1)]);
+      yield* store.append("Counter-y", 0, [event(1)]);
+      yield* store.append("Counter-x", 1, [event(2)]);
+      yield* store.append("Counter-z", 0, [event(1)]);
+      yield* store.append("Counter-x", 2, [event(3)]);
+      yield* erase("Counter-x", 3);
+
+      // readAll fromPosition after erasure: tombstones keep their positions
+      const fromMid = Chunk.toReadonlyArray(
+        yield* Stream.runCollect(store.readAll({ fromPosition: 3n })),
+      );
+      expect(fromMid.map((entry) => entry.position)).toEqual([3n, 4n, 5n]);
+      expect(fromMid.map((entry) => entry.type)).toEqual(["Erased", "Incremented", "Erased"]);
+
+      // readAll fromPosition past the end
+      const pastEnd = Chunk.toReadonlyArray(
+        yield* Stream.runCollect(store.readAll({ fromPosition: 6n })),
+      );
+      expect(pastEnd).toEqual([]);
+
+      // read fromVersion on the erased stream: tombstones keep their versions
+      const streamFromMid = Chunk.toReadonlyArray(
+        yield* Stream.runCollect(store.read("Counter-x", { fromVersion: 2 })),
+      );
+      expect(streamFromMid.map((entry) => entry.version)).toEqual([2, 3]);
+      expect(streamFromMid.every((entry) => entry.type === "Erased")).toBe(true);
+
+      // read fromVersion past the end of the erased stream
+      const streamPastEnd = Chunk.toReadonlyArray(
+        yield* Stream.runCollect(store.read("Counter-x", { fromVersion: 4 })),
+      );
+      expect(streamPastEnd).toEqual([]);
+
+      // batched readAll after erasure
+      const batched = Chunk.toReadonlyArray(
+        yield* Stream.runCollect(store.readAll({ fromPosition: 2n, batchSize: 2 })),
+      );
+      expect(batched.map((entry) => entry.position)).toEqual([2n, 3n]);
+    });
+    await Effect.runPromise(program.pipe(Effect.provide(InMemoryAll)));
+  });
 });

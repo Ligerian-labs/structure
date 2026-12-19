@@ -237,4 +237,124 @@ describe("InMemoryEventStore", () => {
     });
     await Effect.runPromise(program.pipe(Effect.provide(InMemoryEventStore)));
   });
+
+  test("read fromVersion boundary: exact match, past the end, and missing stream", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* EventStore;
+      yield* store.append("Counter-b", 0, [event(1), event(2), event(3)]);
+      // fromVersion at the first version returns everything
+      expect((yield* collect(store.read("Counter-b", { fromVersion: 1 }))).length).toBe(3);
+      // fromVersion at an exact middle version returns from there
+      const mid = yield* collect(store.read("Counter-b", { fromVersion: 2 }));
+      expect(mid.map((entry) => entry.version)).toEqual([2, 3]);
+      // fromVersion at the last version returns just that event
+      const last = yield* collect(store.read("Counter-b", { fromVersion: 3 }));
+      expect(last.map((entry) => entry.version)).toEqual([3]);
+      // fromVersion past the end returns nothing
+      expect(yield* collect(store.read("Counter-b", { fromVersion: 4 }))).toEqual([]);
+      expect(yield* collect(store.read("Counter-b", { fromVersion: 100 }))).toEqual([]);
+      // missing stream returns nothing at any fromVersion
+      expect(yield* collect(store.read("Counter-missing"))).toEqual([]);
+      expect(yield* collect(store.read("Counter-missing", { fromVersion: 5 }))).toEqual([]);
+    });
+    await Effect.runPromise(program.pipe(Effect.provide(InMemoryEventStore)));
+  });
+
+  test("readAll fromPosition boundary: exact match, past the end, and empty store", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* EventStore;
+      // Empty store: any fromPosition yields nothing
+      expect(yield* collect(store.readAll())).toEqual([]);
+      expect(yield* collect(store.readAll({ fromPosition: 1n }))).toEqual([]);
+      expect(yield* collect(store.readAll({ fromPosition: 100n }))).toEqual([]);
+
+      yield* store.append("Counter-p1", 0, [event(1)]);
+      yield* store.append("Counter-p2", 0, [event(1)]);
+      yield* store.append("Counter-p1", 1, [event(2)]);
+      // Positions are 1, 2, 3
+      expect((yield* collect(store.readAll({ fromPosition: 1n }))).length).toBe(3);
+      const mid = yield* collect(store.readAll({ fromPosition: 2n }));
+      expect(mid.map((entry) => entry.position)).toEqual([2n, 3n]);
+      const last = yield* collect(store.readAll({ fromPosition: 3n }));
+      expect(last.map((entry) => entry.position)).toEqual([3n]);
+      // fromPosition past the end returns nothing
+      expect(yield* collect(store.readAll({ fromPosition: 4n }))).toEqual([]);
+      expect(yield* collect(store.readAll({ fromPosition: 1000n }))).toEqual([]);
+    });
+    await Effect.runPromise(program.pipe(Effect.provide(InMemoryEventStore)));
+  });
+
+  test("readAll fromPosition composes with partition filter and batchSize at boundaries", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* EventStore;
+      // Positions: 1(a), 2(b), 3(a), 4(none), 5(b), 6(a)
+      yield* store.append("Counter-f1", 0, [partitioned(1, "a")]);
+      yield* store.append("Counter-f2", 0, [partitioned(1, "b")]);
+      yield* store.append("Counter-f1", 1, [partitioned(2, "a")]);
+      yield* store.append("Counter-f3", 0, [event(1)]);
+      yield* store.append("Counter-f2", 1, [partitioned(2, "b")]);
+      yield* store.append("Counter-f1", 2, [partitioned(3, "a")]);
+
+      // Partition filter starting mid-log: only matching events from that position
+      const fromMid = yield* collect(store.readAll({ partition: "a", fromPosition: 3n }));
+      expect(fromMid.map((entry) => entry.position)).toEqual([3n, 6n]);
+      // Partition filter from past the end
+      expect(yield* collect(store.readAll({ partition: "a", fromPosition: 7n }))).toEqual([]);
+      // Partition filter from the very start
+      const fromStart = yield* collect(store.readAll({ partition: "b", fromPosition: 1n }));
+      expect(fromStart.map((entry) => entry.position)).toEqual([2n, 5n]);
+      // batchSize caps the filtered+positioned result
+      const paged = yield* collect(
+        store.readAll({ partition: "a", fromPosition: 1n, batchSize: 2 }),
+      );
+      expect(paged.map((entry) => entry.position)).toEqual([1n, 3n]);
+      // batchSize without partition from a mid position
+      const pagedAll = yield* collect(store.readAll({ fromPosition: 2n, batchSize: 2 }));
+      expect(pagedAll.map((entry) => entry.position)).toEqual([2n, 3n]);
+      // batchSize larger than remaining events
+      const pagedBig = yield* collect(store.readAll({ fromPosition: 5n, batchSize: 100 }));
+      expect(pagedBig.map((entry) => entry.position)).toEqual([5n, 6n]);
+    });
+    await Effect.runPromise(program.pipe(Effect.provide(InMemoryEventStore)));
+  });
+
+  test("read/readAll binary search stays correct across a larger log with interleaved streams", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* EventStore;
+      const streams = 7;
+      const perStream = 50;
+      const total = streams * perStream;
+      for (let i = 0; i < total; i++) {
+        const stream = `Counter-L${i % streams}`;
+        const version = Math.floor(i / streams);
+        yield* store.append(stream, version, [event(version + 1)]);
+      }
+      // Verify every possible fromPosition returns the exact suffix
+      for (let from = 1; from <= total + 2; from++) {
+        const result = yield* collect(store.readAll({ fromPosition: BigInt(from) }));
+        expect(result.length).toBe(Math.max(0, total - from + 1));
+        for (let i = 0; i < result.length; i++) {
+          expect(result[i]?.position).toBe(BigInt(from + i));
+        }
+      }
+      // Verify every possible fromVersion on one stream returns the exact suffix
+      for (let from = 1; from <= perStream + 2; from++) {
+        const result = yield* collect(store.read("Counter-L0", { fromVersion: from }));
+        expect(result.length).toBe(Math.max(0, perStream - from + 1));
+        for (let i = 0; i < result.length; i++) {
+          expect(result[i]?.version).toBe(from + i);
+        }
+      }
+      // Verify batched reads at every offset return the exact window
+      for (let from = 1; from <= total; from += 13) {
+        const result = yield* collect(store.readAll({ fromPosition: BigInt(from), batchSize: 17 }));
+        const expected = Math.min(17, total - from + 1);
+        expect(result.length).toBe(expected);
+        for (let i = 0; i < result.length; i++) {
+          expect(result[i]?.position).toBe(BigInt(from + i));
+        }
+      }
+    });
+    await Effect.runPromise(program.pipe(Effect.provide(InMemoryEventStore)));
+  });
 });
